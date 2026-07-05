@@ -1,0 +1,54 @@
+# Qt build directories
+build-*/
+*.pro.user
+
+# Compilation outputs
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Qt generated files
+moc_*.cpp
+moc_*.h
+ui_*.h
+qrc_*.cpp
+
+# Debug symbols
+*.pdb
+*.dSYM/
+
+# Makefiles
+Makefile*
+object_script.*
+
+# Configuration files
+compile_commands.json
+.qmake.stash
+
+# Temporary files
+*.autosave
+*.tmp
+
+# IDE settings
+.vs/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Database files
+*.db
+*.sqlite
+
+# Upload records
+upload.ini
+
+# Resource files that are compiled
+*.qrc
+
+# OS files
+Thumbs.db
+.DS_Store
