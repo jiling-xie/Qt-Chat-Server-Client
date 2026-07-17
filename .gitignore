@@ -1,54 +1,64 @@
-# Qt build directories
-build-*/
+# Qt编译产物
 *.pro.user
-
-# Compilation outputs
+*.pro.user.*
+Makefile
+Makefile.Debug
+Makefile.Release
 *.o
 *.obj
-*.exe
+*.a
+*.lib
 *.dll
 *.so
 *.dylib
-
-# Qt generated files
+*.qrc
 moc_*.cpp
 moc_*.h
-ui_*.h
 qrc_*.cpp
-
-# Debug symbols
-*.pdb
-*.dSYM/
-
-# Makefiles
-Makefile*
-object_script.*
-
-# Configuration files
-compile_commands.json
+ui_*.h
+.rcc
 .qmake.stash
 
-# Temporary files
-*.autosave
-*.tmp
+# 可执行文件
+*.exe
+Client/Client
+Server/Server
 
-# IDE settings
-.vs/
+# 构建目录
+build/
+Build/
+build-*/
+release/
+debug/
+
+# IDE配置
 .vscode/
+.idea/
 *.swp
 *.swo
-*~
 
-# Database files
-*.db
-*.sqlite
+# 日志文件
+*.log
+*.txt
 
-# Upload records
-upload.ini
+# 配置文件
+socket.config
 
-# Resource files that are compiled
-*.qrc
+# 临时文件
+*.tmp
+*.bak
 
-# OS files
-Thumbs.db
+# macOS
 .DS_Store
+
+# Windows
+Thumbs.db
+
+# 测试项目
+untitled/
+
+# VS Code工作区配置
+*.code-workspace
+
+# 自动保存文件
+*.autosave
