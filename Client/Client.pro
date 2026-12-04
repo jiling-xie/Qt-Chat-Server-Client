@@ -25,7 +25,7 @@ SOURCES += \
     onlineuser.cpp \
     protocol.cpp \
     reshandle.cpp \
-    uploader.cpp
+    uploadtask.cpp
 
 HEADERS += \
     chat.h \
@@ -36,8 +36,7 @@ HEADERS += \
     onlineuser.h \
     protocol.h \
     reshandle.h \
-    uploader.h \
-    uploadrecord.h
+    uploadtask.h
 
 FORMS += \
     chat.ui \

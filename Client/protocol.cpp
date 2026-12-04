@@ -1,14 +1,17 @@
 #include "protocol.h"
-#include "string.h"
-#include "stdlib.h"
+#include <string.h>
+#include <stdlib.h>
 
-PDU *mkPDU(uint uiMsgLen)//PDU初始化函数实现
+// 统一构造函数：两端只保留这一份实现，构造即清零，避免 caData 带脏数据
+PDU *mkPDU(uint uiMsgLen)
 {
-    uint uiTotalLen=uiMsgLen+sizeof(PDU);//计算总长度
-    PDU* pdu=(PDU*)malloc(uiTotalLen);//malloc一个对象申请空间
-    if(pdu==nullptr) exit(1);//如果pdu为空说明malloc失败退出程序
+    uint uiTotalLen = uiMsgLen + sizeof(PDU);
+    PDU* pdu = (PDU*)malloc(uiTotalLen);
+    if(pdu == nullptr) {
+        exit(1);
+    }
     memset(pdu, 0, uiTotalLen);
-    pdu->uiTotalLen=uiTotalLen;
-    pdu->uiMsgLen=uiMsgLen;
+    pdu->uiTotalLen = uiTotalLen;
+    pdu->uiMsgLen = uiMsgLen;
     return pdu;
 }

@@ -1,310 +1,374 @@
 #include "reshandle.h"
 #include "mytcpserver.h"
+#include "mytcpsocket.h"
 #include "operatedb.h"
 #include "server.h"
+
 #include <QDebug>
 #include <QDir>
+#include <QFileInfo>
+
+namespace {
+
+/* 名字字段是 32 字节定长，按 UTF-8 边界截断，避免把汉字截成半个 */
+void copyName(char* dst, const QString& name)
+{
+    const QByteArray utf8 = name.toUtf8();
+    int len = utf8.size();
+    if(len > NAME_LEN){
+        len = NAME_LEN;
+        while(len > 0 && (uchar(utf8.at(len)) & 0xC0) == 0x80) --len;   // 退到字符起始字节
+    }
+    memset(dst, 0, NAME_LEN);
+    memcpy(dst, utf8.constData(), size_t(len));
+}
+
+QString nameFromField(const char* src, int len)
+{
+    int n = 0;
+    while(n < len && src[n] != '\0') ++n;
+    return QString::fromUtf8(src, n);
+}
+
+/* caMsg 里的路径可能带尾部 \0，按实际长度取到第一个 \0 为止 */
+QString pathFromMsg(const PDU* pdu)
+{
+    int n = 0;
+    while(n < int(pdu->uiMsgLen) && pdu->caMsg[n] != '\0') ++n;
+    return QDir::cleanPath(QString::fromUtf8(pdu->caMsg, n));
+}
+
+} // namespace
 
 ResHandle::ResHandle()
 {
+}
 
+QString ResHandle::userName() const
+{
+    return socket ? socket->m_strLoginName : QString();
+}
+
+QString ResHandle::userRoot() const
+{
+    return QDir::cleanPath(QString("%1/%2").arg(Server::getInstance().m_rootPath).arg(userName()));
+}
+
+bool ResHandle::checkPath(const QString &path) const
+{
+    if(userName().isEmpty()) return false;
+    const QString clean = QDir::cleanPath(path);
+    return clean == userRoot() || clean.startsWith(userRoot() + "/");
 }
 
 PDU *ResHandle::handle_regist()
 {
-    //取出用户名 密码
-    char caName[32]={'\0'};
-    char caPwd[32]={'\0'};
-    memcpy(caName,pdu->caData,32);
-    memcpy(caPwd,pdu->caData+32,32);
-    qDebug() <<"caName"<<caName<<"caPwd"<<caPwd;
-    //调用handleRegist函数处理注册并用ret接收返回值
-    bool ret = OperateDB::getInstance().handleRegist(caName,caPwd);
-    if(ret){//注册成功创建文件夹
+    const QString name = nameFromField(pdu->caData, NAME_LEN);
+    const QString pwd = nameFromField(pdu->caData + NAME_LEN, NAME_LEN);
+    qDebug() << "注册" << name;
+
+    bool ret = OperateDB::getInstance().handleRegist(name.toUtf8().constData(),
+                                                     pwd.toUtf8().constData());
+    if(ret){
+        const QString path = QString("%1/%2").arg(Server::getInstance().m_rootPath).arg(name);
         QDir dir;
-        bool res = dir.mkdir(QString("%1/%2").arg(Server::getInstance().m_rootPath).arg(caName));
-        qDebug()<<"创建"<<caName<<"用户文件夹 res"<<res;
+        if(!dir.mkpath(path)){
+            qDebug() << "创建用户目录失败" << path;
+        }
     }
-    qDebug() <<"regist ret"<<ret;
-    //将注册是否成功返回给客户端
-    PDU* respdu=mkPDU();
-    memcpy(respdu->caData,&ret,sizeof(bool));
-    respdu->uiType=ENUM_TYPE_REGIST_REPOND;
+
+    PDU* respdu = mkPDU();
+    memcpy(respdu->caData, &ret, sizeof(bool));
+    respdu->uiType = ENUM_TYPE_REGIST_REPOND;
     return respdu;
 }
 
 PDU *ResHandle::handle_find()
 {
-    char caName[32];
-    memcpy(caName,pdu->caData,32);
-    qDebug() <<"caName"<<caName;
-    int ret = OperateDB::getInstance().handleFindUser(caName);
-    qDebug() <<"handleFindUser ret:"<<ret;
+    const QString name = nameFromField(pdu->caData, NAME_LEN);
+    int ret = OperateDB::getInstance().handleFindUser(name.toUtf8().constData());
     PDU* respdu = mkPDU();
-    memcpy(respdu->caData,&ret,sizeof (int));
-    respdu->uiType=ENUM_TYPE_FIND_USER_REPOND;
+    pduWriteInt(respdu->caData, ret);
+    respdu->uiType = ENUM_TYPE_FIND_USER_REPOND;
     return respdu;
 }
 
-PDU *ResHandle::handle_login(QString& m_strLoginName)
+PDU *ResHandle::handle_login()
 {
-    if (pdu == nullptr) {
-           qDebug() << "handle_login error: pdu is null";
-           return nullptr;
-       }
-    char caName[32]={'\0'};
-    memcpy(caName,pdu->caData,32);
-    char caPwd[32]={'\0'};
-    memcpy(caPwd,pdu->caData+32,32);
-    qDebug() <<"caName"<<caName<<"caPwd"<<caPwd;
-    bool ret = OperateDB::getInstance().handleLogin(caName,caPwd);
-    if(ret) m_strLoginName=caName ;//如果登录成功 记录登录用户名
-    qDebug() <<"handleLogin ret:"<<ret;
+    if(pdu == nullptr || socket == nullptr) return nullptr;
+
+    const QString name = nameFromField(pdu->caData, NAME_LEN);
+    const QString pwd = nameFromField(pdu->caData + NAME_LEN, NAME_LEN);
+
+    bool ret = OperateDB::getInstance().handleLogin(name.toUtf8().constData(),
+                                                    pwd.toUtf8().constData());
+    if(ret){
+        socket->m_strLoginName = name;      // 登录成功后连接才具备身份
+        const QString path = QString("%1/%2").arg(Server::getInstance().m_rootPath).arg(name);
+        QDir().mkpath(path);
+        qDebug() << "登录成功" << name << socket->peerAddress().toString();
+    }
+
     PDU* respdu = mkPDU();
-    memcpy(respdu->caData,&ret,sizeof (bool));
-    respdu->uiType=ENUM_TYPE_LOGIN_REPOND;
+    memcpy(respdu->caData, &ret, sizeof(bool));
+    respdu->uiType = ENUM_TYPE_LOGIN_REPOND;
     return respdu;
 }
 
 PDU *ResHandle::handle_onlinUser()
 {
-    QStringList resList=OperateDB::getInstance().handleOnlineUser();
-    PDU* respdu=mkPDU(resList.size()*32);
-    for(int i=0;i<resList.size();i++){
-        memcpy(respdu->caMsg+i*32,resList[i].toStdString().c_str(),32);
+    QStringList resList = OperateDB::getInstance().handleOnlineUser();
+    PDU* respdu = mkPDU(uint(resList.size() * NAME_LEN));
+    for(int i = 0; i < resList.size(); ++i){
+        copyName(respdu->caMsg + i * NAME_LEN, resList[i]);
     }
-    respdu->uiType=ENUM_TYPE_ONLINE_USER_REPOND;
+    respdu->uiType = ENUM_TYPE_ONLINE_USER_REPOND;
     return respdu;
 }
 
 PDU *ResHandle::handle_addFriend()
 {
-    char caCurName[32]={'\0'};
-    char caTarName[32]={'\0'};
-    memcpy(caCurName,pdu->caData,32);
-    memcpy(caTarName,pdu->caData+32,32);
-    //判断调用数据库处理函数是否满足加好友的条件
-    int ret=OperateDB::getInstance().handleAddFriend(caCurName,caTarName);
-    qDebug() <<"ret"<<ret;
-    if(ret==1){
-        //服务器调用转发函数转发给目标客户端
-        pdu->uiType=ENUM_TYPE_ADD_FRIEND_FORWARD;
-        MyTcpServer::getInstance().forward(pdu,caTarName);
+    const QString curName = nameFromField(pdu->caData, NAME_LEN);
+    const QString tarName = nameFromField(pdu->caData + NAME_LEN, NAME_LEN);
+
+    const int ret = OperateDB::getInstance().handleAddFriend(curName.toUtf8().constData(),
+                                                             tarName.toUtf8().constData());
+    if(ret == 1){
+        // 对方在线：转发一份副本（原 pdu 指向接收缓冲，不能直接释放）
+        PDU* forwardPdu = mkPDU(pdu->uiMsgLen);
+        memcpy(forwardPdu->caData, pdu->caData, 64);
+        if(pdu->uiMsgLen > 0){
+            memcpy(forwardPdu->caMsg, pdu->caMsg, pdu->uiMsgLen);
+        }
+        forwardPdu->uiType = ENUM_TYPE_ADD_FRIEND_FORWARD;
+        MyTcpServer::getInstance().forward(forwardPdu, tarName.toUtf8().constData());
         return nullptr;
     }
-    PDU* respdu=mkPDU();
-    respdu->uiType=ENUM_TYPE_ADD_FRIEND_REPOND;
-    memcpy(respdu->caData,&ret,sizeof(int));
+
+    PDU* respdu = mkPDU();
+    pduWriteInt(respdu->caData, ret);
+    respdu->uiType = ENUM_TYPE_ADD_FRIEND_REPOND;
     return respdu;
 }
 
 PDU *ResHandle::handle_addFriend_agree()
 {
-    char caCurName[32]={'\0'};
-    char caTarName[32]={'\0'};
-    memcpy(caCurName,pdu->caData,32);
-    memcpy(caTarName,pdu->caData+32,32);
-    bool ret=OperateDB::getInstance().handleAddFriendAgree(caCurName,caTarName);
-    qDebug() <<"handle_addFriend_agree  ret:"<<ret;
-    PDU* respdu=mkPDU();
-    respdu->uiType=ENUM_TYPE_ADD_FRIEND_AGREE_REPOND;
-    memcpy(respdu->caData,&ret,sizeof (bool));
-    MyTcpServer::getInstance().forward(respdu,caCurName);
+    const QString curName = nameFromField(pdu->caData, NAME_LEN);
+    const QString tarName = nameFromField(pdu->caData + NAME_LEN, NAME_LEN);
+
+    bool ret = OperateDB::getInstance().handleAddFriendAgree(curName.toUtf8().constData(),
+                                                             tarName.toUtf8().constData());
+
+    // 请求方也要收到结果，好刷新好友列表
+    PDU* notify = mkPDU();
+    memcpy(notify->caData, &ret, sizeof(bool));
+    notify->uiType = ENUM_TYPE_ADD_FRIEND_AGREE_REPOND;
+    MyTcpServer::getInstance().sendTo(curName, notify);
+
+    PDU* respdu = mkPDU();
+    memcpy(respdu->caData, &ret, sizeof(bool));
+    respdu->uiType = ENUM_TYPE_ADD_FRIEND_AGREE_REPOND;
     return respdu;
 }
 
 PDU *ResHandle::handle_flushFriend()
 {
-    QStringList res = OperateDB::getInstance().handleFlushFriend(pdu->caData);
-    PDU* respdu=mkPDU(res.size()*32);
-    respdu->uiType=ENUM_TYPE_FLUSH_FRIEND_REPOND;
-    for(int i=0;i<res.size();i++){
-        memcpy(respdu->caMsg+i*32,res[i].toStdString().c_str(),32);
+    QStringList res = OperateDB::getInstance().handleFlushFriend(userName().toUtf8().constData());
+    PDU* respdu = mkPDU(uint(res.size() * NAME_LEN));
+    respdu->uiType = ENUM_TYPE_FLUSH_FRIEND_REPOND;
+    for(int i = 0; i < res.size(); ++i){
+        copyName(respdu->caMsg + i * NAME_LEN, res[i]);
     }
-    qDebug()<<"handle_flushFriend pdu->caMsg"<<pdu->caMsg;
     return respdu;
 }
 
 PDU *ResHandle::handle_deleteFriend()
 {
-    char caCurName[32]={'\0'};
-    char caTarName[32]={'\0'};
-    memcpy(caCurName,pdu->caData,32);
-    memcpy(caTarName,pdu->caData+32,32);
-    bool ret = OperateDB::getInstance().handleDeleteFriend(caCurName,caTarName);
-    PDU* respdu=mkPDU();
-    respdu->uiType=ENUM_TYPE_DELETE_FRIEND_REPOND;
-    memcpy(respdu->caData,&ret,sizeof (bool));
+    const QString curName = nameFromField(pdu->caData, NAME_LEN);
+    const QString tarName = nameFromField(pdu->caData + NAME_LEN, NAME_LEN);
+    bool ret = OperateDB::getInstance().handleDeleteFriend(curName.toUtf8().constData(),
+                                                           tarName.toUtf8().constData());
+    PDU* respdu = mkPDU();
+    respdu->uiType = ENUM_TYPE_DELETE_FRIEND_REPOND;
+    memcpy(respdu->caData, &ret, sizeof(bool));
     return respdu;
 }
 
 PDU *ResHandle::handle_chat()
 {
-    qDebug()<<"服务器处理聊天请求";
-    char caTarName[32]={'\0'};
-    memcpy(caTarName,pdu->caData+32,32);
-    pdu->uiType=ENUM_TYPE_CHAT_FORWARD;
-    MyTcpServer::getInstance().forward(pdu,caTarName);
-    return NULL;
-    qDebug()<<"服务器处理聊天请求结束";
+    const QString tarName = nameFromField(pdu->caData + NAME_LEN, NAME_LEN);
+
+    PDU* forwardPdu = mkPDU(pdu->uiMsgLen);
+    memcpy(forwardPdu->caData, pdu->caData, 64);
+    if(pdu->uiMsgLen > 0){
+        memcpy(forwardPdu->caMsg, pdu->caMsg, pdu->uiMsgLen);
+    }
+    forwardPdu->uiType = ENUM_TYPE_CHAT_FORWARD;
+    MyTcpServer::getInstance().forward(forwardPdu, tarName.toUtf8().constData());
+    return nullptr;
 }
 
 PDU *ResHandle::handle_mkdir()
 {
-    QString strPath=QString("%1/%2").arg(pdu->caMsg).arg(pdu->caData);
-    qDebug()<<"handle_Mkdir strPath"<<strPath;
-    QDir dir;
-    bool ret = dir.mkdir(strPath);
-    PDU* respdu=mkPDU();
-    memcpy(respdu->caData,&ret,sizeof (bool));
-    respdu->uiType=ENUM_TYPE_MKDIR_REPOND;
-    return respdu;
-}
-PDU *ResHandle::handle_flushFile()
-{
-    qDebug()<<"进入处理刷新文件列表函数";
-    QDir dir(pdu->caMsg);
-    QFileInfoList fileInfoList = dir.entryInfoList();
-    //统计有效文件
-    int ivoidCount=0;
-    for(auto & fileinfo:fileInfoList){
-        if(fileinfo.fileName()!="." && fileinfo.fileName()!="..") ivoidCount++;
+    const QString name = nameFromField(pdu->caData, NAME_LEN);
+    const QString base = pathFromMsg(pdu);
+    const QString path = base + "/" + name;
+
+    bool ret = false;
+    if(checkPath(path) && !name.isEmpty() && !name.contains('/')){
+        ret = QDir().mkpath(path);
+    } else {
+        qDebug() << "mkdir 路径非法" << path;
     }
 
-    PDU* respdu=mkPDU(ivoidCount * sizeof(FileInfo));
-    respdu->uiType=ENUM_TYPE_FLUSH_FILE_REPOND;
-    for(int i=0, j=0; i<fileInfoList.size();i++){
-        if(fileInfoList[i].fileName() == "." || fileInfoList[i].fileName() == "..") continue;
-        FileInfo* pFileInfo = (FileInfo*)(respdu->caMsg+j++ * sizeof(FileInfo));
-        if(fileInfoList[i].isDir()) pFileInfo->iFileType=0;//文件夹类型
-        else pFileInfo->iFileType=1;//文件类型
-        memcpy(pFileInfo->caName,fileInfoList[i].fileName().toStdString().c_str(),32);
-        qDebug()<<"handle_flushFile pFileInfo->caName"<<pFileInfo->caName;
+    PDU* respdu = mkPDU();
+    memcpy(respdu->caData, &ret, sizeof(bool));
+    respdu->uiType = ENUM_TYPE_MKDIR_REPOND;
+    return respdu;
+}
+
+PDU *ResHandle::handle_flushFile()
+{
+    const QString path = pathFromMsg(pdu);
+    QList<QString> dirs;
+    QList<QString> files;
+
+    if(checkPath(path)){
+        QDir dir(path);
+        if(dir.exists()){
+            const QFileInfoList list = dir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
+            for(const QFileInfo& info : list){
+                dirs.append(info.fileName());
+            }
+        }
+        const int uid = OperateDB::getInstance().userId(userName());
+        if(uid >= 0){
+            const QList<DbFileEntry> entries = OperateDB::getInstance().listUserFiles(uid, path);
+            for(const DbFileEntry& entry : entries){
+                files.append(entry.name);
+            }
+        }
+    } else {
+        qDebug() << "flushFile 路径非法" << path;
     }
-    for(int i = 0; i < ivoidCount; ++i) {
-        FileInfo* info = (FileInfo*)(respdu->caMsg + i * sizeof(FileInfo));
-        qDebug() << "File" << i << "Name:" << info->caName << "Type:" << info->iFileType;
+
+    const int total = dirs.size() + files.size();
+    PDU* respdu = mkPDU(uint(total * sizeof(FileInfo)));
+    respdu->uiType = ENUM_TYPE_FLUSH_FILE_REPOND;
+
+    int index = 0;
+    for(const QString& name : dirs){
+        FileInfo* info = (FileInfo*)(respdu->caMsg + index * sizeof(FileInfo));
+        info->iFileType = 0;
+        copyName(info->caName, name);
+        ++index;
+    }
+    for(const QString& name : files){
+        FileInfo* info = (FileInfo*)(respdu->caMsg + index * sizeof(FileInfo));
+        info->iFileType = 1;
+        copyName(info->caName, name);
+        ++index;
     }
     return respdu;
 }
 
 PDU *ResHandle::handle_delFile()
 {
-    QFileInfo fileinfo(pdu->caMsg);
-    bool ret;
-    if(fileinfo.isDir()){
-        QDir dir(pdu->caMsg);
-        ret = dir.removeRecursively();
+    const QString path = pathFromMsg(pdu);
+    bool ret = false;
+
+    if(checkPath(path) && path != userRoot()){
+        const int uid = OperateDB::getInstance().userId(userName());
+        const QFileInfo info(path);
+
+        if(info.isDir()){
+            ret = QDir(path).removeRecursively();
+            if(ret && uid >= 0){
+                OperateDB::getInstance().removeFilesUnderDir(uid, path);
+            }
+        } else {
+            QString storePath;
+            int refCount = 0;
+            ret = OperateDB::getInstance().removeUserFile(uid, info.absolutePath(), info.fileName(),
+                                                          nullptr, &storePath, &refCount);
+            // 最后一条引用被删掉时，物理文件也删掉
+            if(ret && refCount <= 0 && !storePath.isEmpty()){
+                QFile::remove(storePath);
+            }
+            if(!ret && QFile::exists(path)){
+                ret = QFile::remove(path);      // 兼容老数据：文件直接放在用户目录里
+            }
+        }
+    } else {
+        qDebug() << "delFile 路径非法" << path;
     }
-    else {
-        QFile file;
-        ret = file.remove(pdu->caMsg);
-    }
-    qDebug()<<"handle_delFile ret"<<ret;
+
     PDU* respdu = mkPDU();
-    respdu->uiType=ENUM_TYPE_DEL_FILE_REPOND;
-    memcpy(respdu->caData,&ret,sizeof(bool));
+    respdu->uiType = ENUM_TYPE_DEL_FILE_REPOND;
+    memcpy(respdu->caData, &ret, sizeof(bool));
     return respdu;
 }
 
 PDU *ResHandle::handle_rename()
 {
-    char caOldName[32]={'\0'};
-    char caNewName[32]={'\0'};
-    memcpy(caOldName,pdu->caData,32);
-    memcpy(caNewName,pdu->caData+32,32);
-    QString strOldPath=QString("%1/%2").arg(pdu->caMsg).arg(caOldName);
-    QString strNewPath=QString("%1/%2").arg(pdu->caMsg).arg(caNewName);
-    QFileInfo fileinfo(strOldPath);
-    bool ret;
-    if(fileinfo.isDir()){
-        QDir dir(strOldPath);
-        ret = dir.rename(strOldPath,strNewPath);
-    }else {
-        QFile file;
-        ret = file.rename(strOldPath,strNewPath);
+    const QString oldName = nameFromField(pdu->caData, NAME_LEN);
+    const QString newName = nameFromField(pdu->caData + NAME_LEN, NAME_LEN);
+    const QString base = pathFromMsg(pdu);
+
+    bool ret = false;
+    if(checkPath(base) && !newName.isEmpty() && !newName.contains('/')){
+        const QString oldPath = base + "/" + oldName;
+        const QString newPath = base + "/" + newName;
+
+        if(QFileInfo(oldPath).isDir()){
+            ret = QDir().rename(oldPath, newPath);
+            if(ret){
+                const int uid = OperateDB::getInstance().userId(userName());
+                if(uid >= 0) OperateDB::getInstance().cascadeDirRename(uid, oldPath, newPath);
+            }
+        } else {
+            const int uid = OperateDB::getInstance().userId(userName());
+            ret = uid >= 0 && OperateDB::getInstance().renameUserFile(uid, base, oldName, newName);
+        }
     }
-    qDebug()<<"rename ret"<<ret;
+
     PDU* respdu = mkPDU();
-    respdu->uiType=ENUM_TYPE_RENAME_REPOND;
-    memcpy(respdu->caData,&ret,sizeof(bool));
+    respdu->uiType = ENUM_TYPE_RENAME_REPOND;
+    memcpy(respdu->caData, &ret, sizeof(bool));
     return respdu;
 }
 
 PDU *ResHandle::handle_move()
 {
-    char caOldName[32] = {'\0'};
-    char caNewName[32] = {'\0'};
-    memcpy(caOldName, pdu->caData, 32);
-    memcpy(caNewName, pdu->caData + 32, 32);
-    QString curPath = pdu->caMsg;
-
-    QString strOldPath = QString("%1/%2").arg(curPath).arg(caOldName);
-    QFileInfo fileinfo(strOldPath);
-    if (!fileinfo.exists()) {
-        qDebug() << "源文件不存在";
-        bool ret = false;
-        PDU *respdu = mkPDU(0);
-        respdu->uiType = ENUM_TYPE_MOVE_REPOND;
-        memcpy(respdu->caData, &ret, sizeof(bool));
-        return respdu;
-    }
-
-    // 解析目标目录（支持相对/绝对路径）
-    QDir curDir(curPath);
-    QString targetDir = curDir.absoluteFilePath(caNewName);
-    QDir targetDirObj(targetDir);
-    if (!targetDirObj.exists()) return nullptr;
-
-    // 最终新路径 = 目标目录 + 原文件名
-    QString strNewPath = QString("%1/%2").arg(targetDir).arg(caOldName);
-
-    // 禁止移动到自身
-    if (strOldPath == strNewPath) return nullptr;
+    const QString name = nameFromField(pdu->caData, NAME_LEN);
+    const QString target = nameFromField(pdu->caData + NAME_LEN, NAME_LEN);
+    const QString curPath = pathFromMsg(pdu);
 
     bool ret = false;
-    if (fileinfo.isDir()) {
-        QDir dir;
-        ret = dir.rename(strOldPath, strNewPath);
-    } else {
-        ret = QFile::rename(strOldPath, strNewPath);
+    if(checkPath(curPath) && !target.isEmpty()){
+        // / 开头的是相对用户根目录，否则相对当前目录
+        QString targetDir = target.startsWith('/') ? userRoot() + target : curPath + "/" + target;
+        targetDir = QDir::cleanPath(targetDir);
+
+        if(checkPath(targetDir) && QDir(targetDir).exists()){
+            const QString oldPath = curPath + "/" + name;
+            const QString newPath = targetDir + "/" + name;
+
+            if(QFileInfo(oldPath).isDir()){
+                ret = QDir().rename(oldPath, newPath);
+                if(ret){
+                    const int uid = OperateDB::getInstance().userId(userName());
+                    if(uid >= 0) OperateDB::getInstance().cascadeDirRename(uid, oldPath, newPath);
+                }
+            } else {
+                const int uid = OperateDB::getInstance().userId(userName());
+                ret = uid >= 0 && OperateDB::getInstance().moveUserFile(uid, curPath, name, targetDir);
+            }
+        }
     }
 
-    qDebug() << "move result" << ret;
-    PDU *respdu = mkPDU(0);
+    PDU* respdu = mkPDU();
     respdu->uiType = ENUM_TYPE_MOVE_REPOND;
     memcpy(respdu->caData, &ret, sizeof(bool));
     return respdu;
 }
-
-PDU *ResHandle::handle_uploadFileInit()
-{
-    char caFileName[32]={'\0'};
-    memcpy(caFileName,pdu->caData,32);
-    memcpy(&m_ifileSize,pdu->caData+32,sizeof(qint64));
-    m_ireceiveSize=0;
-    QString strPath = QString("%1/%2").arg(pdu->caMsg).arg(caFileName);
-    m_file.setFileName(strPath);
-    bool ret = m_file.open(QIODevice::WriteOnly);
-    qDebug() << "handle_uploadFileInit ret" << ret;
-    PDU *respdu = mkPDU(0);
-    respdu->uiType = ENUM_TYPE_UPLOAD_FILE_INIT_REPOND;
-    memcpy(respdu->caData, &ret, sizeof(bool));
-    return respdu;
-}
-
-PDU *ResHandle::handle_uploadFileData()
-{
-    m_file.write(pdu->caMsg,pdu->uiMsgLen);
-    m_ireceiveSize += pdu->uiMsgLen;
-    if(m_ireceiveSize < m_ifileSize){
-        return nullptr;
-    }
-    m_file.close();
-    PDU *respdu = mkPDU();
-    respdu->uiType = ENUM_TYPE_UPLOAD_FILE_DATA_REPOND;
-    return respdu;
-}
-
-
-

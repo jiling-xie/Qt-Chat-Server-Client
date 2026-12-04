@@ -1,26 +1,45 @@
 #include "client.h"
 #include "protocol.h"
 #include "ui_client.h"
-#include "string.h"
 #include "index.h"
+#include "uploadtask.h"
 
 #include <QFile>
 #include <QDebug>
 #include <QHostAddress>
 #include <QMessageBox>
+#include <QRandomGenerator>
+#include <QDateTime>
 
-Client::Client(QWidget *parent): QWidget(parent), ui(new Ui::Client)
+Client::Client(QWidget *parent) : QWidget(parent), ui(new Ui::Client)
 {
     ui->setupUi(this);
     loadConfig();
-    m_socket.connectToHost(QHostAddress(m_strIP),m_usPort);//调用函数connectToHost连接服务器
-    connect(&m_socket,&QTcpSocket::connected,this,&Client::showConnect);//关联信号和槽函数
-    connect(&m_socket,&QTcpSocket::readyRead,this,&Client::receiveMsg);
-    m_handle_msg=new ResHandle;
+
+    m_heartbeatTimer = new QTimer(this);
+    m_heartbeatTimer->setInterval(HEARTBEAT_INTERVAL_MS);
+    connect(m_heartbeatTimer, &QTimer::timeout, this, &Client::onHeartbeatTimeout);
+
+    m_reconnectTimer = new QTimer(this);
+    m_reconnectTimer->setSingleShot(true);
+    connect(m_reconnectTimer, &QTimer::timeout, this, &Client::tryReconnect);
+
+    connect(&m_socket, &QTcpSocket::connected, this, &Client::showConnect);
+    connect(&m_socket, &QTcpSocket::readyRead, this, &Client::receiveMsg);
+    connect(&m_socket, &QTcpSocket::disconnected, this, &Client::onDisconnected);
+    connect(&m_socket,
+            static_cast<void(QAbstractSocket::*)(QAbstractSocket::SocketError)>(&QAbstractSocket::error),
+            this, &Client::onSocketError);
+
+    m_handle_msg = new ResHandle;
+
+    m_socket.connectToHost(QHostAddress(m_strIP), m_usPort);
 }
 
 Client::~Client()
 {
+    m_heartbeatTimer->stop();
+    m_reconnectTimer->stop();
     delete ui;
     delete m_handle_msg;
 }
@@ -32,15 +51,16 @@ void Client::loadConfig()//加载配置文件
         qDebug() <<"loadConfig 文件打开失败";
         return;
     }
-    QString strData = QString(file.readAll());//取出数据
-    qDebug() <<"strData" <<strData;
-    QStringList strList = strData.split("\r\n");//根据\r\n拆分
-    m_strIP=strList[0];
-    m_usPort=strList[1].toUShort();
-    m_rootPath=strList[2];
-    qDebug() <<"m_strIP"<<m_strIP
-            <<"m_usPort" <<m_usPort
-            <<"m_rootPath" <<m_rootPath;
+    QString strData = QString::fromUtf8(file.readAll());
+    QStringList strList = strData.split("\r\n", QString::SkipEmptyParts);
+    if(strList.size() < 3){
+        qDebug() << "loadConfig 配置项不足";
+        return;
+    }
+    m_strIP = strList[0].trimmed();
+    m_usPort = quint16(strList[1].trimmed().toUShort());
+    m_rootPath = strList[2].trimmed();
+    qDebug() << "配置" << m_strIP << m_usPort << m_rootPath;
     file.close();
 }
 
@@ -52,132 +72,194 @@ Client &Client::getInstance()//客户端类全局访问节点
 
 void Client::sendMsg(PDU *pdu)
 {
-    m_socket.write((char *)pdu,pdu->uiTotalLen);
-    qDebug() <<"Client send msg pdu->uiTotalLen" <<pdu->uiTotalLen
-            <<"pdu->uiMsgLen"<<pdu->uiMsgLen
-            <<"pdu->uiType"<<pdu->uiType
-            <<"pdu->caData"<<pdu->caData
-            <<"pdu->caData+32"<<pdu->caData+32
-            <<"pdu->caMsg"<<pdu->caMsg;
+    if(pdu == nullptr) return;
+
+    // 连接不可用时直接丢弃，避免在已关闭的 socket 上堆积
+    if(m_socket.state() != QAbstractSocket::ConnectedState){
+        free(pdu);
+        return;
+    }
+
+    const qint64 written = m_socket.write((const char*)pdu, pdu->uiTotalLen);
+    if(written != qint64(pdu->uiTotalLen)){
+        qDebug() << "sendMsg 写入不完整" << written << pdu->uiTotalLen;
+    }
     free(pdu);
-    pdu=nullptr;
 }
 
+void Client::showConnect()
+{
+    qDebug() << "连接成功";
+    m_missCount = 0;
+    m_reconnectDelay = 1000;
+    m_reconnectTimer->stop();
+    m_heartbeatTimer->start();
 
+    // 断线重连后服务端会话已失效，需要重新登录
+    if(!m_strLoginName.isEmpty() && !m_strPwd.isEmpty()){
+        tryRelogin();
+    }
+}
+
+void Client::tryRelogin()
+{
+    PDU* pdu = mkPDU();
+    pdu->uiType = ENUM_TYPE_LOGIN_REQUEST;
+    memcpy(pdu->caData, m_strLoginName.toUtf8().constData(),
+           size_t(qMin(m_strLoginName.toUtf8().size(), NAME_LEN)));
+    memcpy(pdu->caData + NAME_LEN, m_strPwd.toUtf8().constData(),
+           size_t(qMin(m_strPwd.toUtf8().size(), NAME_LEN)));
+    sendMsg(pdu);
+}
+
+void Client::onHeartbeatTimeout()
+{
+    m_missCount++;
+    if(m_missCount >= HEARTBEAT_MAX_MISS){
+        qDebug() << "心跳连续无响应，判定连接已断";
+        m_heartbeatTimer->stop();
+        m_socket.abort();          // 触发 disconnected -> 进入重连
+        onDisconnected();
+        return;
+    }
+
+    PDU* pdu = mkPDU();
+    pdu->uiType = ENUM_TYPE_HEARTBEAT_REQUEST;
+    pduWriteInt64(pdu->caData, QDateTime::currentMSecsSinceEpoch());
+    sendMsg(pdu);
+}
+
+void Client::onSocketError(QAbstractSocket::SocketError err)
+{
+    qDebug() << "socket error" << err << m_socket.errorString();
+    if(m_socket.state() == QAbstractSocket::UnconnectedState){
+        onDisconnected();
+    }
+}
+
+void Client::onDisconnected()
+{
+    m_heartbeatTimer->stop();
+    m_bLoggedIn = false;
+
+    if(!m_reconnectTimer->isActive()){
+        m_reconnectTimer->start(m_reconnectDelay);
+    }
+}
+
+void Client::tryReconnect()
+{
+    if(m_socket.state() != QAbstractSocket::UnconnectedState){
+        return;
+    }
+
+    buff.clear();                  // 丢掉半包残留，避免新旧数据拼接
+    m_socket.abort();
+    qDebug() << "尝试重连" << m_strIP << m_usPort;
+    m_socket.connectToHost(QHostAddress(m_strIP), m_usPort);
+
+    // 指数退避 + 抖动，封顶 30s，避免服务端重启时所有客户端同时回来
+    m_reconnectDelay = qMin(m_reconnectDelay * 2, 30000);
+    const int jitter = QRandomGenerator::global()->bounded(m_reconnectDelay / 5 + 1);
+    m_reconnectTimer->start(m_reconnectDelay + jitter);
+}
 
 void Client::handleMsg(PDU *pdu)
 {
-    m_handle_msg->pdu=pdu;  
-    switch (pdu->uiType) {//switch 判断消息类型
-    case ENUM_TYPE_REGIST_REPOND:{//处理注册消息服务器给出的响应
+    switch (pdu->uiType) {
+    case ENUM_TYPE_HEARTBEAT_REPOND:
+        m_missCount = 0;
+        break;
+
+    // 上传相关的响应统一交给当前上传任务处理
+    case ENUM_TYPE_CHECK_FILE_REPOND:
+    case ENUM_TYPE_UPLOAD_CHUNK_REPOND:
+    case ENUM_TYPE_UPLOAD_DONE_REPOND:
+    case ENUM_TYPE_UPLOAD_PROGRESS_FORWARD:
+    case ENUM_TYPE_UPLOAD_TAKEOVER_FORWARD:
+        if(m_uploadTask != nullptr){
+            m_uploadTask->handlePdu(pdu);
+        }
+        break;
+
+    case ENUM_TYPE_REGIST_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_regist();
         break;
-    }
-    case ENUM_TYPE_LOGIN_REPOND:{//处理登录消息服务器给出的响应
-        qDebug()<<"1";
+    case ENUM_TYPE_LOGIN_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_login();
         break;
-    }
-    case ENUM_TYPE_FIND_USER_REPOND:{//处理查找消息服务器给出的响应
+    case ENUM_TYPE_FIND_USER_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_findUser();
         break;
-    }
-    case ENUM_TYPE_ONLINE_USER_REPOND:{
+    case ENUM_TYPE_ONLINE_USER_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_onlineUser();
         break;
-    }
-    case ENUM_TYPE_ADD_FRIEND_REPOND:{
+    case ENUM_TYPE_ADD_FRIEND_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_addFriendRequst();
         break;
-    }
-    case ENUM_TYPE_ADD_FRIEND_FORWARD:{
+    case ENUM_TYPE_ADD_FRIEND_FORWARD:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_addFriendForward();
         break;
-    }
-    case ENUM_TYPE_ADD_FRIEND_AGREE_REPOND:{
+    case ENUM_TYPE_ADD_FRIEND_AGREE_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_addFriendAgree();
         break;
-    }
-    case ENUM_TYPE_FLUSH_FRIEND_REPOND:{
+    case ENUM_TYPE_FLUSH_FRIEND_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_flushFriend();
         break;
-    }
-    case ENUM_TYPE_DELETE_FRIEND_REPOND:{
+    case ENUM_TYPE_DELETE_FRIEND_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_deleteFriend();
         break;
-    }
-    case ENUM_TYPE_CHAT_FORWARD:{
+    case ENUM_TYPE_CHAT_FORWARD:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_Chat();
         break;
-    }
-    case ENUM_TYPE_MKDIR_REPOND:{
+    case ENUM_TYPE_MKDIR_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_Mkdir();
         break;
-    }
-    case ENUM_TYPE_FLUSH_FILE_REPOND:{
+    case ENUM_TYPE_FLUSH_FILE_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_flushFile();
         break;
-    }
-    case ENUM_TYPE_DEL_FILE_REPOND:{
+    case ENUM_TYPE_DEL_FILE_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_delFile();
         break;
-    }
-    case ENUM_TYPE_RENAME_REPOND:{
+    case ENUM_TYPE_RENAME_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_rename();
         break;
-    }
-    case ENUM_TYPE_MOVE_REPOND:{
+    case ENUM_TYPE_MOVE_REPOND:
+        m_handle_msg->pdu = pdu;
         m_handle_msg->handle_move();
         break;
-    }
-    case ENUM_TYPE_UPLOAD_FILE_INIT_REPOND :{
-        m_handle_msg->handle_uploadFile();
+    default:
         break;
     }
-    case ENUM_TYPE_UPLOAD_FILE_DATA_REPOND :{
-        m_handle_msg->handle_uploadFileData();
-        break;
-    }
-    default: break;
-    }
-
 }
 
-void Client::showConnect()//连接到服务器的关联槽函数 打印连接成功
-{
-    qDebug()<<"连接成功";
-}
-
-
-//void Client::on_pushButton_clicked()
-//{
-//    QString strMsg = ui->input_LE->text();//获取文本框中内容
-//    PDU* pdu = mkPDU(strMsg.toStdString().size()+1);//不能直接strMsg.size,那样中文的话不对,size得到的是字符数不是字节数
-//    memcpy(&pdu->caMsg,strMsg.toStdString().c_str(),strMsg.toStdString().size());
-//    pdu->uiType=ENUM_TYPE_REGIST_REQUEST;
-//    m_socket.write((char*)pdu,pdu->uiTotalLen);
-//    qDebug() <<"send msg pdu->uiTotalLen" <<pdu->uiTotalLen
-//            <<"pdu->uiMsgLen"<<pdu->uiMsgLen
-//            <<"pdu->uiType"<<pdu->uiType
-//            <<"pdu->caData"<<pdu->caData
-//            <<"pdu->caMsg"<<pdu->caMsg;
-//    free(pdu);
-//    pdu=nullptr;
-//}
-
-void Client::on_regist_PB_clicked()//注册槽函数
+void Client::on_regist_PB_clicked()
 {
     QString strUser = ui->user_LE->text();
     QString strPwd = ui->pwd_LE->text();
-    if(strUser.toStdString().size()<=0 || strUser.toStdString().size()>32
-        || strPwd.toStdString().size()<=0 || strPwd.toStdString().size()>32){
-        QMessageBox::critical(this,"注册","用户名或密码长度不合法");//弹窗提示
+    if(strUser.toUtf8().size() <= 0 || strUser.toUtf8().size() > NAME_LEN
+        || strPwd.toUtf8().size() <= 0 || strPwd.toUtf8().size() > NAME_LEN){
+        QMessageBox::critical(this, "注册", "用户名或密码长度不合法");
         return;
     }
-    PDU* pdu=mkPDU();
-    pdu->uiType=ENUM_TYPE_REGIST_REQUEST;
-    memcpy(pdu->caData,strUser.toStdString().c_str(),32);
-    memcpy(pdu->caData+32,strPwd.toStdString().c_str(),32);
+    PDU* pdu = mkPDU();
+    pdu->uiType = ENUM_TYPE_REGIST_REQUEST;
+    memcpy(pdu->caData, strUser.toUtf8().constData(), size_t(strUser.toUtf8().size()));
+    memcpy(pdu->caData + NAME_LEN, strPwd.toUtf8().constData(), size_t(strPwd.toUtf8().size()));
     sendMsg(pdu);
 }
 
@@ -185,32 +267,45 @@ void Client::on_login_PB_clicked()
 {
     QString strUser = ui->user_LE->text();
     QString strPwd = ui->pwd_LE->text();
-    if(strUser.toStdString().size()<=0 || strUser.toStdString().size()>32
-        || strPwd.toStdString().size()<=0 || strPwd.toStdString().size()>32){
-        QMessageBox::critical(this,"登录","用户名或密码长度不合法");//错误弹窗提示
+    if(strUser.toUtf8().size() <= 0 || strUser.toUtf8().size() > NAME_LEN
+        || strPwd.toUtf8().size() <= 0 || strPwd.toUtf8().size() > NAME_LEN){
+        QMessageBox::critical(this, "登录", "用户名或密码长度不合法");
         return;
     }
+
     m_strLoginName = strUser;
-    PDU* pdu=mkPDU();
-    pdu->uiType=ENUM_TYPE_LOGIN_REQUEST;
-    memcpy(pdu->caData,strUser.toStdString().c_str(),32);
-    memcpy(pdu->caData+32,strPwd.toStdString().c_str(),32);
+    m_strPwd = strPwd;
+
+    PDU* pdu = mkPDU();
+    pdu->uiType = ENUM_TYPE_LOGIN_REQUEST;
+    memcpy(pdu->caData, strUser.toUtf8().constData(), size_t(strUser.toUtf8().size()));
+    memcpy(pdu->caData + NAME_LEN, strPwd.toUtf8().constData(), size_t(strPwd.toUtf8().size()));
     sendMsg(pdu);
 }
 
-void Client::receiveMsg()//接收消息槽函数
+void Client::receiveMsg()
 {
-    qDebug() <<"receiveMsg接收消息长度"<<m_socket.bytesAvailable();
-    QByteArray data = m_socket.readAll();
-    buff.append(data);
-    while( buff.size() >= int(sizeof(PDU)) ){//如果小于pdu则不可能是信息
+    buff.append(m_socket.readAll());
+    m_missCount = 0;               // 收到任何数据都说明链路存活
+
+    while(buff.size() >= int(sizeof(PDU))){
         PDU* pdu = (PDU*)buff.data();
-        if( buff.size() < int(pdu->uiTotalLen) )  break;//小于总长度是半包
+
+        // 长度校验：过小的包非法，过大的包直接断连，避免缓冲被撑爆
+        if(pdu->uiTotalLen < sizeof(PDU) || pdu->uiTotalLen > uint(MAX_PACKET_SIZE)){
+            qDebug() << "非法包长度" << pdu->uiTotalLen << "，断开连接";
+            buff.clear();
+            m_socket.abort();
+            return;
+        }
+        if(uint(buff.size()) < pdu->uiTotalLen) break;   // 半包，等下一次
+
         handleMsg(pdu);
-        buff.remove(0,pdu->uiTotalLen);
+        buff.remove(0, int(pdu->uiTotalLen));
     }
 }
 
-
-
-
+PDU* Client::readMsg()
+{
+    return nullptr;                // 组包走 buff，保留接口仅为兼容旧调用
+}

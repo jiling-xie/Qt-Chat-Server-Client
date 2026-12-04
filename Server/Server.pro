@@ -16,23 +16,23 @@ DEFINES += QT_DEPRECATED_WARNINGS
 #DEFINES += QT_DISABLE_DEPRECATED_BEFORE=0x060000    # disables all the APIs deprecated before Qt 6.0.0
 
 SOURCES += \
-    clienttask.cpp \
     main.cpp \
     mytcpserver.cpp \
     mytcpsocket.cpp \
     operatedb.cpp \
     protocol.cpp \
     reshandle.cpp \
-    server.cpp
+    server.cpp \
+    uploadtask.cpp
 
 HEADERS += \
-    clienttask.h \
     mytcpserver.h \
     mytcpsocket.h \
     operatedb.h \
     protocol.h \
     reshandle.h \
-    server.h
+    server.h \
+    uploadtask.h
 
 # Default rules for deployment.
 qnx: target.path = /tmp/$${TARGET}/bin

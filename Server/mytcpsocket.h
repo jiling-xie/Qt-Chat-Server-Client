@@ -5,22 +5,26 @@
 #include "protocol.h"
 
 #include <QObject>
-#include <qtcpsocket.h>
+#include <QTcpSocket>
 
 class MyTcpSocket: public QTcpSocket
 {
     Q_OBJECT
 public:
     QString m_strLoginName;
-    ResHandle* m_handleMsg;
+    ResHandle* m_handleMsg = nullptr;
     QByteArray buff;
+    qint64 m_lastActive = 0;      // 最后一次收到数据的时间（心跳超时判定）
+
     MyTcpSocket();
     ~MyTcpSocket();
-    void sendMsg(PDU* respdu);//封装发送消息的函数
+
+    void sendMsg(PDU* respdu);    // 发送并释放 PDU
     PDU* readMsg();
     PDU* handleMsg(PDU* pdu);
+
 public slots:
-    void receiveMsg();//槽函数
+    void receiveMsg();
     void clientOffline();
 };
 

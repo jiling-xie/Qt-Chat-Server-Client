@@ -2,26 +2,33 @@
 #define MYTCPSERVER_H
 
 #include "mytcpsocket.h"
+#include "protocol.h"
 
 #include <QObject>
 #include <QTcpServer>
-#include <QThreadPool>
+#include <QTimer>
 
 class MyTcpServer : public QTcpServer
 {
     Q_OBJECT
 public:
-    QThreadPool m_threadPool;
-    QList<MyTcpSocket*> m_tcpSocketList;//用来存储连接到服务器的套接字描述符(handle)
-    static MyTcpServer& getInstance();//全局访问节点
-    //重写incomingConnection函数 服务器在连接客户端后会自动调用函数 但QTcpServer中函数为空 因此需要继承重写
+    QList<MyTcpSocket*> m_tcpSocketList;    // 在线连接表
+    static MyTcpServer& getInstance();      // 全局访问节点
+
+    // 重写 incomingConnection：新连接直接在服务器线程里托管
     void incomingConnection(qintptr handle) override;
     void removeSocket(MyTcpSocket* mySocket);
-    void forward(PDU* pdu,const char* caTarName);
+    MyTcpSocket* findSocket(const QString& name);
+    void forward(PDU* pdu, const char* caTarName);
+    void sendTo(const QString& name, PDU* pdu);   // 接管 pdu 所有权，找不到人就直接释放
+
 private:
     MyTcpServer();
     MyTcpServer(const MyTcpServer& instance) = delete;
     MyTcpServer& operator=(const MyTcpServer&)=delete;
+
+    void scanTimeout();          // 定期清理心跳超时的连接
+    QTimer* m_scanTimer = nullptr;
 };
 
 #endif // MYTCPSERVER_H

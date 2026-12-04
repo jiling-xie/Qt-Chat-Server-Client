@@ -6,10 +6,13 @@
 
 #include <QTcpSocket>
 #include <QWidget>
+#include <QTimer>
 
-QT_BEGIN_NAMESPACE
-namespace Ui { class Client; }
-QT_END_NAMESPACE
+class UploadTask;
+
+namespace Ui {
+class Client;
+}
 
 class Client : public QWidget
 {
@@ -17,39 +20,46 @@ class Client : public QWidget
 
 public:
     QString m_strIP;
-    quint16 m_usPort;
-    QTcpSocket m_socket;//实例化QTcpSocket对象
+    quint16 m_usPort = 0;
+    QTcpSocket m_socket;
     QString m_strLoginName;
-    ResHandle* m_handle_msg;
+    QString m_strPwd;              // 仅保存在内存，用于断线重连后自动重登
+    bool m_bLoggedIn = false;      // 首次登录成功后置位，重连重登时不再重复切界面
+    ResHandle* m_handle_msg = nullptr;
     QString m_rootPath;
     QByteArray buff;
-
+    UploadTask* m_uploadTask = nullptr;
 
     ~Client();
-    void loadConfig();//加载配置文件
-    static Client& getInstance();//全局访问节点
+    void loadConfig();
+    static Client& getInstance();
 
-    PDU* readMsg();
+    PDU* readMsg();                // 保留接口（实际使用 buff 组包）
     void handleMsg(PDU* pdu);
-
+    void tryRelogin();
 
 public slots:
-    void showConnect();//槽函数声明
-    void sendMsg(PDU* pdu);//封装发送消息的函数
+    void showConnect();
+    void sendMsg(PDU* pdu);
     void receiveMsg();
-
-
+    void onSocketError(QAbstractSocket::SocketError err);
+    void onDisconnected();
+    void onHeartbeatTimeout();
+    void tryReconnect();
 
 private slots:
-//    void on_pushButton_clicked();
-    void on_login_PB_clicked();//登录槽函数
-    void on_regist_PB_clicked();//注册槽函数
+    void on_login_PB_clicked();
+    void on_regist_PB_clicked();
 
-
-private://私有构造函数 删除拷贝构造和赋值运算符 防止创建新对象来实现单例
+private:
     Client(QWidget *parent = nullptr);
-    Client(const Client& instance) = delete;
-    Client& operator=(const Client&)=delete;
+    Client(const Client&) = delete;
+    Client& operator=(const Client&) = delete;
+
     Ui::Client *ui;
+    QTimer* m_heartbeatTimer = nullptr;
+    QTimer* m_reconnectTimer = nullptr;
+    int m_missCount = 0;           // 连续未响应的心跳次数
+    int m_reconnectDelay = 1000;   // 重连退避：1s -> 2s -> ... -> 30s
 };
 #endif // CLIENT_H
