@@ -150,3 +150,15 @@ cd Client && qmake && mingw32-make -j4
 - 数据库账号、存储根目录目前写死在代码 / qrc 里，没有做配置外置。
 - 只在 Windows + MinGW 下编译验证过，未在 Linux / macOS 实测。
 - 没有做过性能压测，上面的参数是按经验取值，不是实测结论。
+
+## DesignCore 目录（面试文档技术点的代码对照与自测）
+
+`DesignCore/` 是一套独立的控制台验证程序，对应《云盘项目核心设计与面试问答详解.md》中的主要技术点，**不修改也不接入上面的 Client / Server 工程**：
+
+- 帧协议与粘包解码（`framecodec`）、PBKDF2 口令存储与 token 哈希 + 通道绑定（`security`）、持有证明挑战/校验（`proofservice`）
+- acceptedOffset / durableOffset 两级进度 + epoch、credit 流控与有界队列（`progress`）、DRR 公平调度（`scheduler`）
+- staging → 校验 → 内容寻址幂等发布、孤儿扫描、按 key 固定 worker 的 `StorageExecutor`（`storage`）
+- 客户端上传状态机（`uploadstatemachine`）、服务端单线程所有者协调器与旧 epoch 丢弃（`uploadcoordinator`）
+- MySQL 五表 schema、事务行锁 / 版本乐观锁 / 配额 / 同名冲突策略 / 幂等 finalize / 孤儿对账（`repository` + `schema.sql`）
+
+构建方式见 `DesignCore/README.md`（在独立构建目录 out-of-source 编译，产物 `DesignCoreTests.exe`，自带 300 项断言自测）。

@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/designcore">
+        <file alias="schema.sql">schema.sql</file>
+    </qresource>
+</RCC>

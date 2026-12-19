@@ -12,6 +12,7 @@ Makefile.Release
 *.so
 *.dylib
 *.qrc
+!DesignCore/resources.qrc
 moc_*.cpp
 moc_*.h
 qrc_*.cpp
